@@ -46,7 +46,8 @@ jobs:
         run: |
           echo "image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/strata-nemochonk" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
-      - name: A buildx builder of its own (the default docker driver re-compresses a layer on push: "unknown blob", 346.22 MB sent for a 341.28 MB layer)
+      # the default docker driver re-compressed a layer on push (346.22 MB sent for a 341.28 MB layer) and ghcr.io answered "unknown blob"
+      - name: A buildx builder of its own
         run: docker buildx create --use --driver docker-container --name nemochonk
       - name: Build
         run: |

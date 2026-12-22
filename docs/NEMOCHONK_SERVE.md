@@ -55,7 +55,8 @@ On one or two cards, the first start makes the routing profile (`/data/hot`): on
 ## 4. As a quadlet
 
 [tools/docker/quadlet/strata-nano.container](../tools/docker/quadlet/strata-nano.container) is the same container as
-a rootless systemd service. It starts at login, and `podman auto-update` updates it when a new image is pushed.
+a rootless systemd service. It starts at login. `podman auto-update` pulls a newly pushed image and restarts the
+service, but only while your user's timer is on (the last line below; it is off by default).
 
 ```sh
 openssl rand -hex 24 | podman secret create strata-nano-key -
@@ -63,6 +64,7 @@ cp tools/docker/quadlet/strata-nano.container ~/.config/containers/systemd/
 systemctl --user daemon-reload
 systemctl --user start strata-nano
 journalctl --user -u strata-nano -f
+systemctl --user enable --now podman-auto-update.timer
 ```
 
 To keep it running after you log out, run `loginctl enable-linger $USER`. To read the key, run

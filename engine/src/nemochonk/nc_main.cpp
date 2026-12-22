@@ -282,7 +282,7 @@ private:
 
 /// Strata's engine line protocol, as terminal/serve/server.py reads it:
 ///   in:  GEN <max_new> [key=value ...] <id,id,...> | STOP | QUIT
-///   out: READY <ctx> stop, PP <done> <total> <ms>, T <id>, DONE <gen> <prompt> <prompt_ms> <decode_ms> <stop|length> 0 0 0, ERR <why>
+///   out: READY <ctx> stop, PP <done> <total> <ms>, T <id>, DONE <gen> <prompt> <prompt_ms> <decode_ms> <stop|length> 0 0 <reused>, ERR <why>
 /// Unknown keys are ignored; anything but GEN/STOP/QUIT is refused with ERR so the server never waits for a DONE.
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
@@ -295,6 +295,10 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
 
     auto in = ServeLines::start();
     std::string line;
+    // The ids the engine's state holds after the last request (its prompt and every reply token but the last, which was
+    // never fed). A prompt that starts with exactly these reads only its tail: an agent resends its whole history each step.
+    // The state cannot be cut back, so any other prompt starts again from nothing.
+    std::vector<int> held;
     while (in->next(line)) {
         if (line.empty() || line == "STOP") continue;
         if (line == "QUIT" || line == "EXIT") break;
@@ -337,13 +341,16 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             return stop;
         };
 
-        eng.reset_state();
+        const size_t reuse = (!held.empty() && held.size() < ids.size() && (int)held.size() == eng.cur_pos()
+                              && std::equal(held.begin(), held.end(), ids.begin())) ? held.size() : 0;
+        if (reuse == 0) eng.reset_state();
+        held.clear();                           // until this request ends well, the state is not known
         std::mt19937_64 rng(seed);
         std::vector<float> logits;
         int next_id = 0;
         std::string err;
         auto t0 = std::chrono::steady_clock::now();
-        if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+        if (!eng.forward_tokens(ids.data() + reuse, (int)(ids.size() - reuse), temp > 0.0f,
                                 temp > 0.0f ? &logits : nullptr, &next_id, err)) {
             std::printf("ERR %s\n", err.c_str());
             std::fflush(stdout);
@@ -358,7 +365,9 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
         int gen_cnt = 0;
         const char* finish = "length";
         bool failed = false;
+        std::vector<int> reply;
         auto emit = [&](int id) {                // false: the reply ends here
+            reply.push_back(id);
             std::printf("T %d\n", id);
             std::fflush(stdout);
             gen_cnt++;
@@ -387,8 +396,13 @@ int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
             std::fflush(stdout);
         } else {
             double tg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
-            std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish);
+            std::printf("DONE %d %zu %.1f %.1f %s 0 0 %zu\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish, reuse);
             std::fflush(stdout);
+            // the state holds the prompt and the reply but its last token, unless an MTP step went past where the reply stopped
+            if ((size_t)eng.cur_pos() == ids.size() + reply.size() - 1) {
+                held = std::move(ids);
+                held.insert(held.end(), reply.begin(), reply.end() - 1);
+            }
         }
         if (quit) break;
     }

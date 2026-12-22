@@ -21,6 +21,7 @@ __pycache__/
 /packs/
 /mtp/
 /models/
+/Models/
 /Strata-data/
 # the folders tools/docker/entrypoint.sh creates in a mounted terminal/data/ (a link to llama.cpp, the models, the keys): never part of a build (#3644)
 /data/install/

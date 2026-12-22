@@ -66,8 +66,8 @@ class ChatTemplate:
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
-        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"
-        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"     # Mistral 5 Nano (serve/nemochonk_dialect.py)        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"  # Mistral 5 Nano (serve/nemochonk_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)

@@ -102,7 +102,7 @@ class TekkenTokenizerTest(unittest.TestCase):
     """A tiny tekken.json: the ids, the tiktoken merge order (by the rank of the token a pair makes) and the special tokens."""
 
     def test_extract_and_encode(self):
-        words = [bytes([b]) for b in range(256)] + [b"ab", b"bc", b"abc", b" a", b"12", b"123"]
+        words = [bytes([b]) for b in range(256)] + [b"ab", b"bc", b"abc", b" a", b"12", b"21", b"212"]
         vocab = [{"rank": i, "token_bytes": base64.b64encode(w).decode(), "token_str": None} for i, w in enumerate(words)]
         specials = [{"rank": i, "token_str": s, "is_control": True} for i, s in enumerate(["<unk>", "<s>", "</s>", "[INST]", "[/INST]"])]
         t = {"config": {"pattern": ST.TEKKEN_PATTERN, "default_vocab_size": 5 + len(words), "default_num_special_tokens": 5, "version": "v15"},
@@ -120,9 +120,10 @@ class TekkenTokenizerTest(unittest.TestCase):
             tk = ST.Tokenizer(toks, (out / "merges.txt").read_text(encoding="utf-8").split("\n"),
                               json.loads((out / "token_type.json").read_text()), cfg["pre"], cfg["special_ids"])
         sid = {w: 5 + i for i, w in enumerate(words)}
-        # "abc": ab (rank 256) merges before bc (257), then ab+c -> abc; "1234" is 1 | 234 (digits grouped from the right)
+        # "abc": ab (rank 256) merges before bc (257), then ab+c -> abc
         self.assertEqual(tk.encode("abc"), [sid[b"abc"]])
-        self.assertEqual(tk.encode("1234"), [sid[b"1"], sid[b"2"], sid[b"3"], sid[b"4"]][:1] + tk.encode("234"))
+        # digits group in threes from the right: "1212" is 1 | 212, never 12 | 12 (which the vocabulary would also allow)
+        self.assertEqual(tk.encode("1212"), [sid[b"1"], sid[b"212"]])
         self.assertEqual(tk.encode("<s>[INST]abc[/INST]", parse_special=True), [1, 3, sid[b"abc"], 4])
         self.assertNotIn(3, tk.encode("[INST]"))                         # in a message it is text
         self.assertEqual(tk.decode(tk.encode("x abc 1234")), "x abc 1234")

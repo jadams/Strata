@@ -35,16 +35,18 @@ GPUS="${GPUS:-$n}"
 if [ -z "${CVEC:-}" ] && [ -f "$MODEL_DIR/mistral5-nano-cvec-uncensored.ncb" ]; then CVEC="$MODEL_DIR/mistral5-nano-cvec-uncensored.ncb"; fi
 mkdir -p "$DATA"
 
-common="--model $MODEL_DIR --ctx $CTX --dense-quant q6all --stable --tp-wy 1"
+quant="--dense-quant q6all --stable --tp-wy 1"
+common="--model $MODEL_DIR --ctx $CTX $quant"
 split="--placement split --split-fast --cpu-q8 --cpu-threads 24 --chunk 256 --stage-min 128 --stage-batch 4 --vram-reserve-gb 0.50 --tp-mx-q8 0 --route-packet --split-early-cpu"
 
-# 1 and 2 cards keep part of the experts in RAM and need a routing profile: one trace on card 0 (SM86_FINAL.md, "Build and inputs"), once
+# 1 and 2 cards keep part of the experts in RAM and need a routing profile: one trace on one card (SM86_FINAL.md, "Build and inputs"), once
 if [ "$GPUS" -le 2 ] && [ ! -s "$HOT" ]; then
   # the card with the most free memory: a desktop on card 0 can leave it short of the trace's 203 slots
   card=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1)
   echo "[strata] making the routing profile $HOT on card $card (once; a minute or two) ..."
+  # its own small context: the prompt is short, and a long CTX's cache would not fit next to the 203 slots on one card
   # shellcheck disable=SC2086
-  CUDA_VISIBLE_DEVICES=$card "$BIN" $common $split --gpus 1 --fixed-slots 203 --mtp 1 --mtp-depth 3 --freeze-cache \
+  CUDA_VISIBLE_DEVICES=$card "$BIN" --model "$MODEL_DIR" --ctx 8704 $quant $split --gpus 1 --fixed-slots 203 --mtp 1 --mtp-depth 3 --freeze-cache \
     --route-trace "$DATA/routes.1" --chat "Implement and test a stable priority queue." --gen 256 >"$DATA/trace.log" 2>&1 ||
     { tail -3 "$DATA/trace.log" >&2; die "the profile trace failed; see $DATA/trace.log"; }
   "$PY" "$APP/nemochonk/nc_profile.py" "$DATA/routes.1" >"$HOT.tmp" && mv "$HOT.tmp" "$HOT"
@@ -64,9 +66,10 @@ if [ -n "${CVEC:-}" ] && [ "$CVEC" != "off" ]; then
 fi
 args="$args ${EXTRA_ARGS:-}"
 
-# the run config serve/server.py reads (serve/nemochonk_kind.py); the tokenizer is made from tekken.json on the first start
+# the run config serve/server.py reads (serve/nemochonk_kind.py); serve makes the tokenizer from tekken.json
+rm -rf /tmp/tokenizer         # made again from this image's tekken rule and template at every start (about 3 s), never an older copy
 # shellcheck disable=SC2086
-"$PY" - "$DATA/nemochonk.json" "$BIN" "$DATA/tokenizer" "$DATA/engine.log" "${MODEL_NAME:-mistral-5-nano}" $args <<'PY'
+"$PY" - "$DATA/nemochonk.json" "$BIN" /tmp/tokenizer "$DATA/engine.log" "${MODEL_NAME:-mistral-5-nano}" $args <<'PY'
 import json, sys
 out, exe, tok, log, name, *args = sys.argv[1:]
 json.dump({"arch": "nemochonk", "exe": exe, "tokenizer": tok, "log": log, "args": args, "model_name": name}, open(out, "w"), indent=1)

@@ -46,9 +46,11 @@ jobs:
         run: |
           echo "image=ghcr.io/$(echo '${{ github.repository_owner }}' | tr '[:upper:]' '[:lower:]')/strata-nemochonk" >> "$GITHUB_OUTPUT"
           echo "sha=$(git rev-parse --short=12 HEAD)" >> "$GITHUB_OUTPUT"
+      - name: A buildx builder of its own (the default docker driver re-compresses a layer on push: "unknown blob", 346.22 MB sent for a 341.28 MB layer)
+        run: docker buildx create --use --driver docker-container --name nemochonk
       - name: Build
         run: |
-          docker build -f tools/docker/Dockerfile.nemochonk --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
+          docker buildx build --load -f tools/docker/Dockerfile.nemochonk --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
             --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
             --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
             -t "${{ steps.names.outputs.image }}:latest" -t "${{ steps.names.outputs.image }}:${{ steps.names.outputs.sha }}" .
@@ -63,7 +65,7 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
         run: |
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          # buildx pushes from the build itself (the layers just built are cached); `docker push` of the loaded image ended in "unknown blob"
+          # the same build again, from the builder's cache: the layers it compressed are the ones it pushes
           docker buildx build --push -f tools/docker/Dockerfile.nemochonk --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
             --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
             --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \

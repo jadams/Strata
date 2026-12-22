@@ -74,5 +74,9 @@ To keep it running after you log out, run `loginctl enable-linger $USER`. To rea
 - No logprobs and no logit bias. A request that asks for them gets a 400 with the reason.
 - The chat template, `terminal/serve/nemochonk_chat_template.jinja`, follows the engine's own prompt order
   (`encode_chat_v15`) and Mistral's usual tool tags. It was not checked against an official template for this model.
+- The presets assume the cards are otherwise empty. If a desktop or another program uses a card, the engine stops with
+  `available on GPU 0: N` and the service starts again in a loop. Set the slot count it reports:
+  `Environment="EXTRA_ARGS=--fixed-slots N"` in the quadlet (measured here: 415 on a 3090 that also holds the desktop,
+  Sunshine and Selkies, about 1.3 GB). The first start runs the profile trace on the card with the most free memory.
 - One or two cards keep part of the model in RAM (about 59 GiB of weights in all). The machine needs enough RAM
   besides what the cards hold.

@@ -18,6 +18,7 @@ import re
 _DSML = "｜DSML｜"          # the full-width bars DeepSeek's template writes
 _HY4 = "<tool_calls{}>"          # Tencent Hy4-Flash: its template builds `<tool_calls:opensource>` from this and the suffix variable
 _LING32 = ("<tool_call>{function-name}", "<arg_key>{arg-key-1}</arg_key>")     # Ling-3.2-Air: the template's own example of the call (the same spelling as GLM's)
+_NEMOCHONK = "[TOOL_CALLS]{{"     # Mistral 5 Nano (serve/nemochonk_chat_template.jinja): [TOOL_CALLS]name[ARGS]{json}
 _INKLING2 = "<|content_invoke_tool_json|>"   # Thinking Machines Inkling-2-Mini: tool_declare<|content_xml|> + <|content_invoke_tool_json|>
 _XML_OPEN = re.compile(r"<function=[^>]*>")
 
@@ -32,6 +33,8 @@ def tool_format(source: str) -> str:
         return "hy4"
     if all(part in source for part in _LING32) and ":opensource" not in source:
         return "ling32"
+    if _NEMOCHONK in source and "[ARGS]" in source:
+        return "nemochonk"
     if _INKLING2 in source or "tool_declare<|content_xml|>" in source:
         return "inkling2"
     has_call = "<tool_call>" in source

@@ -1,7 +1,7 @@
 # Nano on one to three Ampere cards
 
 Use the official 95B Nano preview safetensors and the standalone CUDA 12.6
-build in [SM86_WAVE4.md](SM86_WAVE4.md). The new split implementation is
+build in [SM86_FINAL.md](SM86_FINAL.md). The new split implementation is
 opt-in. Keep the GPU reservation and idle checks in the launch wrapper on a
 shared rig. Check capacity again after changing the context or chunk size.
 

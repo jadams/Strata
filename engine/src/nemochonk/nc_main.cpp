@@ -6,6 +6,11 @@
 
 #include <algorithm>
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <memory>
+#include <mutex>
+#include <thread>
 #include <charconv>
 #include <cmath>
 #include <cstdio>
@@ -234,100 +239,158 @@ int run_info(const std::string& model_dir) {
     return 0;
 }
 
+/// Read stdin on a separate thread so STOP can interrupt a running generation (as hy4flash_gguf/serve.cpp).
+class ServeLines {
+public:
+    static std::shared_ptr<ServeLines> start() {
+        auto lines = std::make_shared<ServeLines>();
+        std::thread([lines] { lines->read(); }).detach();
+        return lines;
+    }
+    bool next(std::string& out) {
+        std::unique_lock<std::mutex> lk(m_);
+        cv_.wait(lk, [this] { return !q_.empty() || eof_; });
+        if (q_.empty()) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+    /// A STOP or QUIT at the head of the queue, without taking the next GEN.
+    bool poll_control(std::string& out) {
+        std::lock_guard<std::mutex> lk(m_);
+        if (q_.empty() || (q_.front() != "STOP" && q_.front() != "QUIT")) return false;
+        out = std::move(q_.front());
+        q_.pop_front();
+        return true;
+    }
+private:
+    void read() {
+        std::string line;
+        while (std::getline(std::cin, line)) {
+            while (!line.empty() && (line.back() == '\r' || line.back() == '\n')) line.pop_back();
+            { std::lock_guard<std::mutex> lk(m_); q_.push_back(line); }
+            cv_.notify_one();
+        }
+        { std::lock_guard<std::mutex> lk(m_); eof_ = true; }
+        cv_.notify_all();
+    }
+    std::mutex m_;
+    std::condition_variable cv_;
+    std::deque<std::string> q_;
+    bool eof_ = false;
+};
+
+/// Strata's engine line protocol, as terminal/serve/server.py reads it:
+///   in:  GEN <max_new> [key=value ...] <id,id,...> | STOP | QUIT
+///   out: READY <ctx> stop, PP <done> <total> <ms>, T <id>, DONE <gen> <prompt> <prompt_ms> <decode_ms> <stop|length> 0 0 0, ERR <why>
+/// Unknown keys are ignored; anything but GEN/STOP/QUIT is refused with ERR so the server never waits for a DONE.
 int run_serve(NcEngine& eng, const NcEngineOpts& opts) {
     const auto& cfg = eng.config();
     const auto& pl  = eng.placement();
-    std::printf("INFO engine=strata-nemochonk-serve-0 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
+    std::printf("INFO engine=strata-nemochonk-serve-1 arch=nemochonk backend=cuda gpus=%d blocks=%d vocab=%d chunk=%d vram_experts=%d/%d mtp=%d\n",
                 pl.num_gpus, cfg.num_blocks(), cfg.vocab_size, opts.max_chunk,
                 pl.total_vram_experts, pl.total_moe_experts, (int)pl.mtp_loaded);
-    std::printf("READY %d 2\n", opts.max_ctx);
+    std::printf("READY %d stop\n", opts.max_ctx);
     std::fflush(stdout);
 
+    auto in = ServeLines::start();
     std::string line;
-    while (std::getline(std::cin, line)) {
-        if (line.empty()) continue;
+    while (in->next(line)) {
+        if (line.empty() || line == "STOP") continue;
         if (line == "QUIT" || line == "EXIT") break;
-        if (line.rfind("GEN ", 0) == 0) {
-            std::istringstream iss(line.substr(4));
-            int max_new = 128;
-            iss >> max_new;
-            float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
-            int top_k = 0;
-            uint64_t seed = 42;
-            std::string tok_csv;
-            std::string tok;
+        if (line.rfind("GEN ", 0) != 0) {
+            std::printf("ERR this engine serves GEN, STOP and QUIT only (got: %.64s)\n", line.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        std::istringstream iss(line.substr(4));
+        int max_new = 128;
+        iss >> max_new;
+        float temp = 0.0f, top_p = 1.0f, min_p = 0.005f;
+        int top_k = 0;
+        uint64_t seed = 42;
+        std::string tok_csv, tok;
+        try {
             while (iss >> tok) {
                 if (tok.rfind("temperature=", 0) == 0) temp = std::stof(tok.substr(12));
                 else if (tok.rfind("top_p=", 0) == 0) top_p = std::stof(tok.substr(6));
                 else if (tok.rfind("min_p=", 0) == 0) min_p = std::stof(tok.substr(6));
                 else if (tok.rfind("top_k=", 0) == 0) top_k = std::stoi(tok.substr(6));
                 else if (tok.rfind("seed=", 0) == 0) seed = std::stoull(tok.substr(5));
-                else tok_csv = tok;
+                else if (tok.find('=') == std::string::npos) tok_csv = tok;
             }
-            auto ids = parse_csv_ints(tok_csv);
-            if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
-
-            eng.reset_state();
-            std::mt19937_64 rng(seed);
-            std::vector<float> logits;
-            int next_id = 0;
-            std::string err;
-            auto t0 = std::chrono::steady_clock::now();
-            if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
-                                    temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                std::printf("ERR %s\n", err.c_str());
-                std::fflush(stdout);
-                continue;
-            }
-            if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
-            auto t1 = std::chrono::steady_clock::now();
-            double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            std::printf("PP %zu %.2f\n", ids.size(), pp_ms);
+        } catch (const std::exception&) {
+            std::printf("ERR bad GEN key: %.64s\n", tok.c_str());
             std::fflush(stdout);
+            continue;
+        }
+        auto ids = parse_csv_ints(tok_csv);
+        if (ids.empty()) { std::printf("ERR empty_prompt\n"); std::fflush(stdout); continue; }
+        if ((int)ids.size() + max_new > opts.max_ctx) max_new = std::max(0, opts.max_ctx - (int)ids.size());
+        if (max_new <= 0) { std::printf("ERR the prompt fills the context (%zu of %d tokens)\n", ids.size(), opts.max_ctx); std::fflush(stdout); continue; }
 
-            int gen_cnt = 0;
-            auto tg0 = std::chrono::steady_clock::now();
-            while (gen_cnt < max_new) {
-                std::printf("TOK %d\n", next_id);
-                std::fflush(stdout);
-                gen_cnt++;
-                if (next_id == TekkenTokenizer::ID_EOS) break;
-                if (gen_cnt >= max_new) break;
-                if (opts.load_mtp && temp <= 0.0f) {
-                    std::vector<int> step_toks;
-                    if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        break;
-                    }
-                    bool stop = false;
-                    for (size_t si = 0; si < step_toks.size(); ++si) {
-                        int tid = step_toks[si];
-                        if (si + 1 < step_toks.size()) {
-                            std::printf("TOK %d\n", tid);
-                            std::fflush(stdout);
-                            gen_cnt++;
-                            if (tid == TekkenTokenizer::ID_EOS || gen_cnt >= max_new) { stop = true; break; }
-                        } else {
-                            next_id = tid;
-                        }
-                    }
-                    if (stop) break;
-                } else {
-                    if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
-                                            temp > 0.0f ? &logits : nullptr, &next_id, err)) {
-                        std::printf("ERR %s\n", err.c_str());
-                        std::fflush(stdout);
-                        break;
-                    }
-                    if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
-                }
+        bool quit = false;
+        auto stopped = [&] {
+            std::string ctl;
+            bool stop = false;
+            while (in->poll_control(ctl)) { stop = true; if (ctl == "QUIT") quit = true; }
+            return stop;
+        };
+
+        eng.reset_state();
+        std::mt19937_64 rng(seed);
+        std::vector<float> logits;
+        int next_id = 0;
+        std::string err;
+        auto t0 = std::chrono::steady_clock::now();
+        if (!eng.forward_tokens(ids.data(), (int)ids.size(), temp > 0.0f,
+                                temp > 0.0f ? &logits : nullptr, &next_id, err)) {
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+            continue;
+        }
+        if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
+        auto t1 = std::chrono::steady_clock::now();
+        double pp_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        std::printf("PP %zu %zu %.0f\n", ids.size(), ids.size(), pp_ms);
+        std::fflush(stdout);
+
+        int gen_cnt = 0;
+        const char* finish = "length";
+        bool failed = false;
+        auto emit = [&](int id) {                // false: the reply ends here
+            std::printf("T %d\n", id);
+            std::fflush(stdout);
+            gen_cnt++;
+            if (id == TekkenTokenizer::ID_EOS) { finish = "stop"; return false; }
+            if (gen_cnt >= max_new) return false;
+            if (stopped()) { finish = "stop"; return false; }
+            return true;
+        };
+        while (emit(next_id)) {
+            if (opts.load_mtp && temp <= 0.0f) {
+                std::vector<int> step_toks;
+                if (!eng.step_mtp_greedy(next_id, opts.mtp_depth, step_toks, err)) { failed = true; break; }
+                if (step_toks.empty()) { err = "the MTP step returned no token"; failed = true; break; }
+                bool go = true;
+                for (size_t si = 0; go && si + 1 < step_toks.size(); ++si) go = emit(step_toks[si]);
+                if (!go) break;
+                next_id = step_toks.back();
+            } else {
+                if (!eng.forward_tokens(&next_id, 1, temp > 0.0f,
+                                        temp > 0.0f ? &logits : nullptr, &next_id, err)) { failed = true; break; }
+                if (temp > 0.0f) next_id = sample_logits(logits, temp, top_p, min_p, top_k, rng);
             }
-            auto tg1 = std::chrono::steady_clock::now();
-            double tg_ms = std::chrono::duration<double, std::milli>(tg1 - tg0).count();
-            std::printf("DONE %d %.2f\n", gen_cnt, tg_ms);
+        }
+        if (failed) {
+            std::printf("ERR %s\n", err.c_str());
+            std::fflush(stdout);
+        } else {
+            double tg_ms = std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t1).count();
+            std::printf("DONE %d %zu %.1f %.1f %s 0 0 0\n", gen_cnt, ids.size(), pp_ms, tg_ms, finish);
             std::fflush(stdout);
         }
+        if (quit) break;
     }
     return 0;
 }

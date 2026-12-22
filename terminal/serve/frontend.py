@@ -66,7 +66,8 @@ class ChatTemplate:
         self._is_hy4 = "<tool_calls{}>" in self.source or "<\uff5creasoning_mode" in self.source
         self._is_inkling2 = "<|content_invoke_tool_json|>" in self.source or "tool_declare<|content_xml|>" in self.source
         from serve import toolformat as _toolformat
-        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"        # Ling-3.2-Air (serve/ling32_dialect.py)
+        self._is_ling32 = _toolformat.tool_format(self.source) == "ling32"
+        self._is_nemochonk = _toolformat.tool_format(self.source) == "nemochonk"     # Mistral 5 Nano (serve/nemochonk_dialect.py)        # Ling-3.2-Air (serve/ling32_dialect.py)
         from serve import qwen4_dialect as _qwen4_dialect
         self._is_qwen4 = _qwen4_dialect.is_qwen4_template(self.source)           # Qwen4-35B-A3B (serve/qwen4_dialect.py): `Reasoning effort is set to X.`, levels off / low / high / xhigh
         self.template = env.from_string(self.source)
@@ -90,6 +91,9 @@ class ChatTemplate:
         elif self._is_ling32:                                    # the template thinks when `enable_thinking` is missing: it is always passed
             from serve import ling32_dialect
             kwargs = ling32_dialect.template_kwargs(kwargs)
+        elif self._is_nemochonk:
+            from serve import nemochonk_dialect
+            kwargs = nemochonk_dialect.template_kwargs(kwargs)
         return self.template.render(messages=messages, tools=tools, add_generation_prompt=add_generation_prompt,
                                     **kwargs)
 
@@ -3174,6 +3178,37 @@ class Ling32OutputParser(OutputParser):
         return out + super().finish(reason)
 
 
+class NemochonkOutputParser(JsonOutputParser):
+    """The parser for Mistral 5 Nano: `[THINK]...[/THINK]` is the reasoning and `[TOOL_CALLS]NAME[ARGS]{json}` a call, translated by serve/nemochonk_dialect.py
+    (the reasoning as events, each call in the JSON form this parser reads).  Starts in the answer: the model opens its own [THINK]."""
+
+    def __init__(self, thinking: bool = True, tools: list[dict] | None = None, stream_tools: bool = False,
+                 recover: bool = False, declared_only: bool = False, deferred: bool = False):
+        super().__init__(thinking=False, tools=tools, stream_tools=stream_tools, recover=True,
+                         declared_only=declared_only, deferred=deferred)
+        from serve import nemochonk_dialect
+        self._dialect = nemochonk_dialect.NemochonkDialect()
+
+    @property
+    def reasoning_now(self) -> bool:
+        return self._dialect.state == "think"
+
+    def _dispatch(self, chunks: list[tuple[str, str]]) -> list[Event]:
+        out: list[Event] = []
+        for kind, chunk in chunks:
+            if kind == "reasoning":
+                out.append(Event("reasoning", chunk))
+            elif chunk:
+                out.extend(super().feed(chunk))
+        return out
+
+    def feed(self, delta: str) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels(delta))
+
+    def finish(self, reason: str | None = None) -> list[Event]:
+        return self._dispatch(self._dialect.feed_channels("", final=True)) + super().finish(reason)
+
+
 class InklingOutputParser(JsonOutputParser):
     """The parser for Inkling-2-Mini: translates `<|content_thinking|>`, `<|content_text|>`, `<|content_invoke_tool_json|>`,
     `<|content_invoke_tool_text|>`, and `<|content_xml|>` channels via serve/inkling_dialect.py.
@@ -3234,4 +3269,6 @@ def parser_for_template(source: str | None):
         return Ling32OutputParser
     if kind == "inkling2":
         return InklingOutputParser
+    if kind == "nemochonk":
+        return NemochonkOutputParser
     return JsonOutputParser if kind == "json" else OutputParser

@@ -100,7 +100,7 @@ O200K_PATTERN = (
 )
 O200K_PRES = ("o200k", "o200k_base", "gpt-4o", "inkling", "inkling2")
 # Qwen4 (`tokenizer.ggml.pre = "qwen4"`) uses the qwen35 splitting rule with ignore_merges=true (llama.cpp src/llama-vocab.cpp).
-IGNORE_MERGES_PRES = O200K_PRES + ("qwen4",)
+IGNORE_MERGES_PRES = O200K_PRES + ("qwen4", "tekken")
 
 
 # The `qwen2` pre-tokenizer (Qwen2 / Qwen3-Next; llama.cpp LLAMA_VOCAB_PRE_TYPE_QWEN2,
@@ -126,6 +126,20 @@ QWEN2_PATTERN = (
 # the Hugging Face `tokenizers` package (terminal/tools/test_ling32_tokenizer_convert.py).  The tokenizer.json's normalizer is NFC: Tokenizer(normalizer="nfc").
 LING32_PATTERN = (
     r"'(?i:[sdmt]|ll|ve|re)|[^\r\n\p{L}\p{N}]?+\p{L}+|\p{N}| ?[^\s\p{L}\p{N}]++[\r\n]*|\s*[\r\n]|\s+(?!\S)|\s+"
+)
+
+
+# Mistral's Tekken pre-tokenizer (tekken.json "config"."pattern", version v15: Mistral 5 Nano / NemoChonk).  The o200k rule without the contraction arms, and digits
+# grouped in threes from the right.  tiktoken BPE: a piece that is a token is that token, else pairs merge by the rank of the token they make (ranks are reset in
+# Tokenizer for this rule, so equal-rank pairs keep the leftmost, as the engine's nc_tekken.hpp does).  extract_tekken() refuses a file whose pattern is another.
+TEKKEN_PATTERN = (
+    r"[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]*[\p{Ll}\p{Lm}\p{Lo}\p{M}]+"
+    r"|[^\r\n\p{L}\p{N}]?[\p{Lu}\p{Lt}\p{Lm}\p{Lo}\p{M}]+[\p{Ll}\p{Lm}\p{Lo}\p{M}]*"
+    r"|\p{N}{1,3}(?=(?:\p{N}{3})*(?!\p{N}))|\p{N}{1,2}"
+    r"| ?[^\s\p{L}\p{N}]+[\r\n/]*"
+    r"|\s*[\r\n]+"
+    r"|\s+(?!\S)"
+    r"|\s+"
 )
 
 
@@ -168,6 +182,8 @@ def pre_tokenizer_kind(pre) -> str | None:
         return "deepseek3"
     if p in O200K_PRES:
         return "o200k"
+    if p == "tekken":
+        return "tekken"
     return None
 
 
@@ -219,11 +235,17 @@ class Tokenizer:
             p0 = self.tokens[i0] if i0 is not None else sys.intern(p0)
             p1 = self.tokens[i1] if i1 is not None else sys.intern(p1)
             self.ranks[(p0, p1)] = i
+        if pre_tokenizer_kind(pre) == "tekken":
+            # tiktoken: a pair's rank is the rank (id) of the token it makes, not its line in merges.txt
+            self.ranks = {k: self.ids[k[0] + k[1]] for k in self.ranks}
         if pre_tokenizer_kind(pre) == "deepseek3":
             seq = [regex.compile(x) for x in DEEPSEEK3_PATTERNS]
             self._split = lambda text: _sequence_findall(seq, text)
         elif pre_tokenizer_kind(pre) == "o200k":
             self._re = regex.compile(O200K_PATTERN)
+            self._split = self._re.findall
+        elif pre_tokenizer_kind(pre) == "tekken":
+            self._re = regex.compile(TEKKEN_PATTERN)
             self._split = self._re.findall
         elif pre_tokenizer_kind(pre) == "qwen2":
             self._re = regex.compile(QWEN2_PATTERN)
@@ -685,6 +707,56 @@ def extract_hf(model_dir, out_dir, pre: str = "gpt-4o", special_ids: dict[str, i
     if (src / "chat_template.jinja").exists():
         (out / "chat_template.jinja").write_text((src / "chat_template.jinja").read_text(encoding="utf-8"),
                                                  encoding="utf-8", newline="\n")
+    return cfg
+
+
+def extract_tekken(tekken_json, out_dir, chat_template=None) -> dict:
+    """Write a tokenizer folder (`out_dir` itself, unlike extract()) from Mistral's tekken.json (Mistral 5 Nano / NemoChonk): ids 0..N-1 are the special tokens (type 3), id N + rank the byte-level token of that rank.
+    The merges are every pair (a, b) whose a, b and a+b are tokens; Tokenizer ranks them by the token they make (tiktoken)."""
+    import base64
+    src = pathlib.Path(tekken_json)
+    t = json.loads(src.read_text(encoding="utf-8"))
+    conf = t["config"]
+    if conf.get("pattern") != TEKKEN_PATTERN:
+        raise ValueError("%s splits text with another rule than Tekken v15's; Strata does not have it" % src)
+    specials = sorted(t["special_tokens"], key=lambda x: x["rank"])
+    n_special = int(conf["default_num_special_tokens"])
+    if [x["rank"] for x in specials] != list(range(n_special)):
+        raise ValueError("%s: the special tokens are not ranks 0..%d" % (src, n_special - 1))
+    n_vocab = int(conf["default_vocab_size"]) - n_special
+    vocab = sorted(t["vocab"], key=lambda x: x["rank"])[:n_vocab]
+    tokens = [x["token_str"] for x in specials]
+    tokens += ["".join(BYTE_TO_UNICODE[b] for b in base64.b64decode(v["token_bytes"])) for v in vocab]
+    types = [3] * n_special + [1] * len(vocab)
+    ids = {tok: i for i, tok in enumerate(tokens)}
+    merges = []
+    for i in range(n_special, len(tokens)):
+        tok = tokens[i]
+        for cut in range(1, len(tok)):
+            if tok[:cut] in ids and tok[cut:] in ids:
+                merges.append("%s %s" % (tok[:cut], tok[cut:]))
+    names = {x["token_str"]: x["rank"] for x in specials}
+    sp = {"bos": names["<s>"], "eos": names["</s>"], "tokenizer.ggml.bos_token_id": names["<s>"], "tokenizer.ggml.eos_token_id": names["</s>"]}
+    tk = Tokenizer(tokens, merges, types, "tekken", sp)
+    out = pathlib.Path(out_dir)
+    out.mkdir(parents=True, exist_ok=True)
+    cfg = {
+        "model": "gpt2",
+        "pre": "tekken",
+        "vocab_size": len(tokens),
+        "n_merges": len(merges),
+        "special_ids": sp,
+        "add_bos_token": False,
+        "ignore_merges": True,
+        "pre_pattern": TEKKEN_PATTERN,
+        "pre_pattern_source": "%s config.pattern (%s)" % (src.name, conf.get("version")),
+    }
+    (out / "vocab.json").write_text(json.dumps(tk.ids, ensure_ascii=False), encoding="utf-8")
+    (out / "merges.txt").write_text("\n".join(merges), encoding="utf-8")
+    (out / "token_type.json").write_text(json.dumps(types), encoding="utf-8")
+    (out / "tokenizer.json").write_text(json.dumps(cfg, ensure_ascii=False, indent=1), encoding="utf-8")
+    if chat_template:
+        (out / "chat_template.jinja").write_text(pathlib.Path(chat_template).read_text(encoding="utf-8"), encoding="utf-8", newline="\n")
     return cfg
 
 

@@ -1,0 +1,45 @@
+# Mistral 5 Nano 95B-A7B (strata-nemochonk, sm_86) behind Strata's API server.  Build from the repository root:
+#
+#   podman build -t strata-nemochonk --build-arg STRATA_COMMIT=$(git rev-parse HEAD) -f tools/docker/Dockerfile.nemochonk .
+#
+# The weights are not in the image; see docs/NEMOCHONK_SERVE.md for the run command and the quadlet.
+ARG CUDA_DEVEL=docker.io/nvidia/cuda:13.0.0-devel-ubuntu24.04
+ARG CUDA_RUNTIME=docker.io/nvidia/cuda:13.0.0-runtime-ubuntu24.04
+ARG RUNTIME_BASE=docker.io/library/ubuntu:24.04
+
+# ---- 1. the engine
+FROM ${CUDA_DEVEL} AS engine-build
+ARG CUDA_ARCHITECTURES=86
+RUN apt-get update && apt-get install -y --no-install-recommends cmake && rm -rf /var/lib/apt/lists/*
+COPY engine/ /src/engine/
+RUN cmake -S /src/engine/src/nemochonk -B /build -DCMAKE_BUILD_TYPE=Release -DCMAKE_CUDA_ARCHITECTURES="${CUDA_ARCHITECTURES}" \
+ && cmake --build /build -j"$(nproc)" --target strata-nemochonk nc_tp_probe \
+ && mkdir -p /out && cp /build/strata-nemochonk /build/nc_tp_probe /src/engine/src/nemochonk/nc_profile.py /out/
+
+# ---- 2. the Terminal (the release archive, built here, as Dockerfile.src does)
+FROM ${RUNTIME_BASE} AS terminal
+ARG STRATA_COMMIT=
+ENV STRATA_BUILD_COMMIT=${STRATA_COMMIT} DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends python3 ca-certificates git && rm -rf /var/lib/apt/lists/*
+COPY . /src/
+RUN python3 /src/tools/packaging/package_terminal.py --out /out --cache /cache \
+ && mkdir -p /opt/strata \
+ && tar -xzf /out/strata-terminal-*-linux-x86_64.tar.gz -C /opt/strata \
+ && mv /opt/strata/strata-terminal-* /opt/strata/terminal \
+ && test -f /opt/strata/terminal/serve/nemochonk_kind.py
+
+# ---- 3. the runtime image (cuBLAS and the CUDA runtime come with the base; the driver comes from the host)
+FROM ${CUDA_RUNTIME}
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends tini ca-certificates libgomp1 && rm -rf /var/lib/apt/lists/*
+COPY --from=terminal /opt/strata/terminal /opt/strata/terminal
+COPY --from=engine-build /out/ /opt/strata/nemochonk/
+COPY tools/docker/nemochonk-entrypoint.sh /opt/strata/entrypoint.sh
+RUN chmod 0755 /opt/strata/entrypoint.sh \
+ && ! ldd /opt/strata/nemochonk/strata-nemochonk | grep 'not found' | grep -v -E 'libcuda\.so|libnvidia'
+ENV PORT=8080 LANG=C.UTF-8 PYTHONUNBUFFERED=1 PYTHONNOUSERSITE=1 NVIDIA_VISIBLE_DEVICES=all NVIDIA_DRIVER_CAPABILITIES=compute,utility
+VOLUME ["/data"]
+EXPOSE 8080
+LABEL org.opencontainers.image.title="Strata: Mistral 5 Nano (strata-nemochonk)"
+STOPSIGNAL SIGTERM
+ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strata/entrypoint.sh"]

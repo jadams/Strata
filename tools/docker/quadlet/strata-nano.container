@@ -1,0 +1,33 @@
+# Mistral 5 Nano on strata-nemochonk behind Strata's API server, as a rootless Podman quadlet (docs/NEMOCHONK_SERVE.md).
+# Install: copy to ~/.config/containers/systemd/, put the key in a secret (`openssl rand -hex 24 | podman secret create strata-nano-key -`),
+# then `systemctl --user daemon-reload && systemctl --user start strata-nano`.  Logs: `journalctl --user -u strata-nano -f`.
+[Unit]
+Description=Strata: Mistral 5 Nano 95B-A7B (strata-nemochonk)
+Wants=network-online.target
+After=network-online.target
+
+[Container]
+ContainerName=strata-nano
+Image=ghcr.io/jadams/strata-nemochonk:latest
+AutoUpdate=registry
+AddDevice=nvidia.com/gpu=all
+# the model pack (uvx hf download alesha-pro/Mistral-5-Nano-95B-A7B-Uncensored-Strata --local-dir ~/models/mistral-5-nano)
+Volume=%h/models/mistral-5-nano:/models:ro,z
+Volume=strata-nano-data:/data
+# only this computer; use 0.0.0.0:8080:8080 to serve the network (keep the key then)
+PublishPort=127.0.0.1:8080:8080
+Secret=strata-nano-key,type=env,target=API_KEY
+Ulimit=memlock=-1:-1
+ShmSize=2g
+# Environment=GPUS=2
+# Environment=CVEC=off
+# Environment=CTX=8704
+
+[Service]
+# the first start makes the routing profile and loads ~59 GiB of weights
+TimeoutStartSec=1800
+TimeoutStopSec=120
+Restart=on-failure
+
+[Install]
+WantedBy=default.target

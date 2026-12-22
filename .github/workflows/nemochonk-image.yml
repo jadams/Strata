@@ -63,5 +63,8 @@ jobs:
           REGISTRY_USER: ${{ github.actor }}
         run: |
           printf '%s' "$REGISTRY_TOKEN" | docker login ghcr.io -u "$REGISTRY_USER" --password-stdin
-          docker push "${{ steps.names.outputs.image }}:latest"
-          docker push "${{ steps.names.outputs.image }}:${{ steps.names.outputs.sha }}"
+          # buildx pushes from the build itself (the layers just built are cached); `docker push` of the loaded image ended in "unknown blob"
+          docker buildx build --push -f tools/docker/Dockerfile.nemochonk --build-arg STRATA_COMMIT="$(git rev-parse HEAD)" \
+            --label org.opencontainers.image.source="${{ github.server_url }}/${{ github.repository }}" \
+            --label org.opencontainers.image.revision="$(git rev-parse HEAD)" \
+            -t "${{ steps.names.outputs.image }}:latest" -t "${{ steps.names.outputs.image }}:${{ steps.names.outputs.sha }}" .

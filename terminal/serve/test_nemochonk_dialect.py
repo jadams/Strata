@@ -78,16 +78,20 @@ class TemplateTest(unittest.TestCase):
         self.assertEqual(toolformat.tool_format(src), "nemochonk")
         self.assertIs(parser_for_template(src), NemochonkOutputParser)
 
-    def test_render_matches_the_engines_order(self):
+    def test_render_in_the_templates_order(self):
+        """The desktop app's template: <s>, the system prompt, the tools once, the settings (default high), then the turns; </s> after each reply."""
         tpl = ChatTemplate(TEMPLATE)
         msgs = [{"role": "system", "content": "Be brief."}, {"role": "user", "content": "Weather?"},
-                {"role": "assistant", "content": "", "tool_calls": [{"function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
+                {"role": "assistant", "content": "", "reasoning_content": "Use the tool.",
+                 "tool_calls": [{"function": {"name": "get_weather", "arguments": '{"city": "Paris"}'}}]},
                 {"role": "tool", "content": "sunny"}, {"role": "user", "content": "Thanks"}]
         got = tpl.render(msgs, tools=WEATHER)
-        self.assertEqual(got, '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS]'
-                              '[INST]Weather?[/INST][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>[TOOL_RESULTS]sunny[/TOOL_RESULTS]'
-                              '[AVAILABLE_TOOLS]' + json.dumps(WEATHER) + '[/AVAILABLE_TOOLS][INST]Thanks[/INST]')
-        self.assertEqual(tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="none"), "<s>[INST]hi[/INST]")
+        self.assertEqual(got, '<s>[SYSTEM_PROMPT]Be brief.[/SYSTEM_PROMPT][AVAILABLE_TOOLS]' + json.dumps(WEATHER) + '[/AVAILABLE_TOOLS]'
+                              '[MODEL_SETTINGS]{"reasoning_effort": "high"}[/MODEL_SETTINGS][INST]Weather?[/INST]'
+                              '[THINK]Use the tool.[/THINK][TOOL_CALLS]get_weather[ARGS]{"city": "Paris"}</s>'
+                              '[TOOL_RESULTS]sunny[/TOOL_RESULTS][INST]Thanks[/INST]')
+        self.assertEqual(tpl.render([{"role": "user", "content": "hi"}], reasoning_effort="low"),
+                         '<s>[MODEL_SETTINGS]{"reasoning_effort": "low"}[/MODEL_SETTINGS][INST]hi[/INST]')
 
 
 class KindTest(unittest.TestCase):

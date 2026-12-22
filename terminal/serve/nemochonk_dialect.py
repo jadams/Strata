@@ -96,7 +96,7 @@ class NemochonkDialect:
 
 
 def normalize_effort(value) -> str | None:
-    """A request's reasoning level in the template's words: none | low | medium | high (None: the template's default, low)."""
+    """A request's reasoning level in the template's words: none | low | medium | high (None: the template's default, high)."""
     if value is None or value is False:
         return "none" if value is False else None
     v = str(value).strip().lower()
@@ -110,8 +110,9 @@ def normalize_effort(value) -> str | None:
 
 
 def template_kwargs(kwargs: dict) -> dict:
-    """The render arguments with the thinking switches the clients send (enable_thinking, reasoning_effort) as this template's reasoning_effort."""
-    out = dict(kwargs)
+    """The render arguments with the thinking switches the clients send (enable_thinking, reasoning_effort) as this template's reasoning_effort
+    (missing: the template's default, high), and the template's bos_token / eos_token, which serve's ChatTemplate does not define."""
+    out = {"bos_token": "<s>", "eos_token": "</s>", **kwargs}
     effort = normalize_effort(out.get("reasoning_effort"))
     if out.get("enable_thinking") is False:
         effort = "none"

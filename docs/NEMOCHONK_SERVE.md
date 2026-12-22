@@ -72,10 +72,12 @@ To keep it running after you log out, run `loginctl enable-linger $USER`. To rea
 
 ## Limits
 
-- One request at a time. The engine reads every prompt from the start: there is no prefix cache between requests.
+- One request at a time. A prompt that extends the last one (a chat's next turn) reads only the new tail; any
+  other prompt is read from the start.
 - No logprobs and no logit bias. A request that asks for them gets a 400 with the reason.
-- The chat template, `terminal/serve/nemochonk_chat_template.jinja`, follows the engine's own prompt order
-  (`encode_chat_v15`) and Mistral's usual tool tags. It was not checked against an official template for this model.
+- The chat template, `terminal/serve/nemochonk_chat_template.jinja`, is the one the Strata app downloads with its
+  NemoChonk pack (`tokenizer/chat_template.jinja`). Its reasoning effort is `high` unless a request asks for
+  `low`, `medium` or `none`, so replies think longer than the engine's own `--chat` default of `low`.
 - The presets assume the cards are otherwise empty. If a desktop or another program uses a card, the engine stops with
   `available on GPU 0: N` and the service starts again in a loop. Set the slot count it reports:
   `Environment="EXTRA_ARGS=--fixed-slots N"` in the quadlet (measured here: 415 on a 3090 that also holds the desktop,

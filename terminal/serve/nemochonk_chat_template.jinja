@@ -1,31 +1,75 @@
-{#- Mistral 5 Nano (NemoChonk, Tekken v15) for strata-nemochonk: the order engine/src/nemochonk/nc_tekken.hpp encode_chat_v15 writes
-    (<s> [SYSTEM_PROMPT] [MODEL_SETTINGS] [INST] ... [/INST]), with Mistral's tool spelling: [AVAILABLE_TOOLS] before the last user turn,
-    [TOOL_CALLS]name[ARGS]{json} for a call, [TOOL_RESULTS]...[/TOOL_RESULTS] for its result.  reasoning_effort: none | low (default) | medium | high. -#}
-{%- set effort = reasoning_effort if reasoning_effort is defined and reasoning_effort else "low" -%}
-{%- set ns = namespace(last_user=-1, system="") -%}
-{%- for m in messages -%}
-  {%- if m.role == "user" -%}{%- set ns.last_user = loop.index0 -%}{%- endif -%}
+{{- bos_token -}}
+{%- set ns = namespace(system_prompt="", reasoning_effort=reasoning_effort | default("high")) -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+        {%- if msg["content"] is string -%}
+            {%- set ns.system_prompt = msg["content"] -%}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {%- set ns.system_prompt = ns.system_prompt + part["text"] -%}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+    {%- endif -%}
 {%- endfor -%}
-{%- macro text(c) -%}
-  {%- if c is string -%}{{ c }}{%- elif c -%}{%- for p in c -%}{%- if p.type == "text" -%}{{ p.text }}{%- endif -%}{%- endfor -%}{%- endif -%}
-{%- endmacro -%}
-<s>
-{%- if messages and messages[0].role == "system" -%}[SYSTEM_PROMPT]{{ text(messages[0].content) }}[/SYSTEM_PROMPT]{%- endif -%}
-{%- if effort != "none" -%}[MODEL_SETTINGS]{"reasoning_effort": "{{ effort }}"}[/MODEL_SETTINGS]{%- endif -%}
-{%- for m in messages -%}
-  {%- if m.role == "system" and loop.first -%}
-  {%- elif m.role == "system" or m.role == "user" -%}
-    {%- if tools and loop.index0 == ns.last_user -%}[AVAILABLE_TOOLS]{{ tools | tojson }}[/AVAILABLE_TOOLS]{%- endif -%}
-    [INST]{{ text(m.content) }}[/INST]
-  {%- elif m.role == "assistant" -%}
-    {%- if m.reasoning_content and loop.index0 > ns.last_user -%}[THINK]{{ m.reasoning_content }}[/THINK]{%- endif -%}
-    {{ text(m.content) }}
-    {%- for tc in m.tool_calls or [] -%}
-      {%- set f = tc.function if tc.function is defined else tc -%}
-      [TOOL_CALLS]{{ f.name }}[ARGS]{{ f.arguments if f.arguments is string else (f.arguments | tojson) }}
-    {%- endfor -%}
-    </s>
-  {%- elif m.role == "tool" -%}
-    [TOOL_RESULTS]{{ text(m.content) }}[/TOOL_RESULTS]
-  {%- endif -%}
+{%- if ns.system_prompt != "" -%}
+    {{- "[SYSTEM_PROMPT]" + ns.system_prompt + "[/SYSTEM_PROMPT]" -}}
+{%- endif -%}
+{%- if tools is defined and tools is not none and tools | length > 0 -%}
+    {{- "[AVAILABLE_TOOLS]" + (tools | tojson) + "[/AVAILABLE_TOOLS]" -}}
+{%- endif -%}
+{%- if ns.reasoning_effort is not none -%}
+    {{- '[MODEL_SETTINGS]{"reasoning_effort": "' + ns.reasoning_effort + '"}[/MODEL_SETTINGS]' -}}
+{%- endif -%}
+{%- for msg in messages -%}
+    {%- if msg["role"] == "system" -%}
+    {%- elif msg["role"] == "user" -%}
+        {{- "[INST]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- elif part["type"] == "image" or part["type"] == "image_url" -%}
+                    {{- "[IMG]" -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- "[/INST]" -}}
+    {%- elif msg["role"] == "assistant" -%}
+        {%- if msg.get("reasoning_content") -%}
+            {{- "[THINK]" + msg["reasoning_content"] + "[/THINK]" -}}
+        {%- elif msg.get("thinking") -%}
+            {{- "[THINK]" + msg["thinking"] + "[/THINK]" -}}
+        {%- endif -%}
+        {%- if msg.get("content") is string -%}
+            {{- msg["content"] -}}
+        {%- elif msg.get("content") is iterable -%}
+            {%- for part in msg["content"] -%}
+                {%- if part["type"] == "thinking" -%}
+                    {{- "[THINK]" + part["thinking"] + "[/THINK]" -}}
+                {%- elif part["type"] == "text" -%}
+                    {{- part["text"] -}}
+                {%- endif -%}
+            {%- endfor -%}
+        {%- endif -%}
+        {%- if msg.get("tool_calls") -%}
+            {%- for tc in msg["tool_calls"] -%}
+                {%- set fn = tc["function"] if "function" in tc else tc -%}
+                {%- set args = fn["arguments"] if fn["arguments"] is string else (fn["arguments"] | tojson) -%}
+                {{- "[TOOL_CALLS]" + fn["name"] + "[ARGS]" + args -}}
+            {%- endfor -%}
+        {%- endif -%}
+        {{- eos_token -}}
+    {%- elif msg["role"] == "tool" -%}
+        {{- "[TOOL_RESULTS]" -}}
+        {%- if msg["content"] is string -%}
+            {{- msg["content"] -}}
+        {%- else -%}
+            {{- msg["content"] | tojson -}}
+        {%- endif -%}
+        {{- "[/TOOL_RESULTS]" -}}
+    {%- endif -%}
 {%- endfor -%}

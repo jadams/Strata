@@ -12,6 +12,7 @@
 #   EXTRA_ARGS   more engine flags, appended as they are
 #   API_KEY      the key clients send; NO_API_KEY=1 serves without one
 #   PORT         default 8080
+#   MODEL_NAME   the model id clients ask for (default mistral-5-nano)
 set -eu
 APP=/opt/strata
 PY="$APP/terminal/python/bin/python3"
@@ -39,11 +40,13 @@ split="--placement split --split-fast --cpu-q8 --cpu-threads 24 --chunk 256 --st
 
 # 1 and 2 cards keep part of the experts in RAM and need a routing profile: one trace on card 0 (SM86_FINAL.md, "Build and inputs"), once
 if [ "$GPUS" -le 2 ] && [ ! -s "$HOT" ]; then
-  echo "[strata] making the routing profile $HOT (once; a minute or two) ..."
+  # the card with the most free memory: a desktop on card 0 can leave it short of the trace's 203 slots
+  card=$(nvidia-smi --query-gpu=index,memory.free --format=csv,noheader,nounits | sort -t, -k2 -nr | head -1 | cut -d, -f1)
+  echo "[strata] making the routing profile $HOT on card $card (once; a minute or two) ..."
   # shellcheck disable=SC2086
-  CUDA_VISIBLE_DEVICES=0 "$BIN" $common $split --gpus 1 --fixed-slots 203 --mtp 1 --mtp-depth 3 --freeze-cache \
+  CUDA_VISIBLE_DEVICES=$card "$BIN" $common $split --gpus 1 --fixed-slots 203 --mtp 1 --mtp-depth 3 --freeze-cache \
     --route-trace "$DATA/routes.1" --chat "Implement and test a stable priority queue." --gen 256 >"$DATA/trace.log" 2>&1 ||
-    die "the profile trace failed; see $DATA/trace.log"
+    { tail -3 "$DATA/trace.log" >&2; die "the profile trace failed; see $DATA/trace.log"; }
   "$PY" "$APP/nemochonk/nc_profile.py" "$DATA/routes.1" >"$HOT.tmp" && mv "$HOT.tmp" "$HOT"
 fi
 
@@ -63,10 +66,10 @@ args="$args ${EXTRA_ARGS:-}"
 
 # the run config serve/server.py reads (serve/nemochonk_kind.py); the tokenizer is made from tekken.json on the first start
 # shellcheck disable=SC2086
-"$PY" - "$DATA/nemochonk.json" "$BIN" "$DATA/tokenizer" "$DATA/engine.log" $args <<'PY'
+"$PY" - "$DATA/nemochonk.json" "$BIN" "$DATA/tokenizer" "$DATA/engine.log" "${MODEL_NAME:-mistral-5-nano}" $args <<'PY'
 import json, sys
-out, exe, tok, log, *args = sys.argv[1:]
-json.dump({"arch": "nemochonk", "exe": exe, "tokenizer": tok, "log": log, "args": args, "model_name": "mistral-5-nano"}, open(out, "w"), indent=1)
+out, exe, tok, log, name, *args = sys.argv[1:]
+json.dump({"arch": "nemochonk", "exe": exe, "tokenizer": tok, "log": log, "args": args, "model_name": name}, open(out, "w"), indent=1)
 PY
 echo "[strata] $GPUS card(s): strata-nemochonk $args"
 
